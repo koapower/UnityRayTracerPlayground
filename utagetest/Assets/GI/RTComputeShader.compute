@@ -377,6 +377,45 @@ float3 GetSmoothTangent(float3 hitPos, Triangle tri, float3 normal)
     return normalize(rawT - dot(rawT, normal) * normal);
 }
 
+// Traces a shadow ray from shadowOrigin toward L (unit vector), accumulating transmission
+// through transparent objects and returning 0 when an opaque occluder is found.
+float ComputeShadowAttenuation(float3 shadowOrigin, float3 L, float distToLight)
+{
+    float attenuation = 1.0;
+    float traveledT   = 0.0;
+
+    [loop]
+    for (int i = 0; i < MAX_BOUNCES; i++)
+    {
+        float remainingT = distToLight - traveledT;
+        if (remainingT <= SHADOW_BIAS)
+            break;
+
+        float shadowT;
+        int   shadowTriIndex, shadowInstIndex;
+        bool  shadowHit = FindClosestIntersect(shadowOrigin, L, remainingT,
+                                               shadowT, shadowTriIndex, shadowInstIndex);
+        if (!shadowHit)
+            break;
+
+        Material shadowMat = _Materials[_Triangles[shadowTriIndex].materialIndex];
+
+        if (shadowMat.kTransmission <= 0.0)
+            return 0.0; // opaque blocker — fully in shadow
+
+        attenuation *= shadowMat.kTransmission;
+        if (attenuation < 0.001)
+            return 0.0;
+
+        // Advance the ray origin past this transparent surface and keep searching
+        float advance = shadowT + SHADOW_BIAS;
+        shadowOrigin  = shadowOrigin + advance * L;
+        traveledT    += advance;
+    }
+
+    return attenuation;
+}
+
 // Direct lighting with Ward BRDF.
 // T and B must be pre-computed world-space tangent and bitangent, orthogonal to normal.
 float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Material mat, float2 uv, float3 T, float3 B)
@@ -426,19 +465,9 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
         float diffuseFactor = (1.0 - pow(1.0 - dotNL / 2.0, 5)) * (1.0 - pow(1.0 - dotNV / 2.0, 5));
         float3 diffuseResult = (28.0 * activeDiffuse / (23.0 * PI)) * (1.0 - specularF0) * diffuseFactor;
 
-        // Shadow Ray
-        float shadowAttenuation = 1.0;
-        float3 shadowOrigin = hitPos + normal * SHADOW_BIAS;
-        {
-            float shadowT;
-            int shadowTriIndex, shadowInstIndex;
-            bool shadowHit = FindClosestIntersect(shadowOrigin, L, distToLight, shadowT, shadowTriIndex, shadowInstIndex);
-            if (shadowHit && shadowT > SHADOW_BIAS && shadowT < distToLight)
-            {
-                Material shadowMat = _Materials[_Triangles[shadowTriIndex].materialIndex];
-                shadowAttenuation = shadowMat.kTransmission;
-            }
-        }
+        // Shadow Ray — traverse all occluders, accumulate transmission through transparent ones
+        float3 shadowOrigin     = hitPos + normal * SHADOW_BIAS;
+        float  shadowAttenuation = ComputeShadowAttenuation(shadowOrigin, L, distToLight);
 
         if (shadowAttenuation > 0)
         {
