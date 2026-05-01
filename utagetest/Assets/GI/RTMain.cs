@@ -14,9 +14,17 @@ public class RTMain : MonoBehaviour
     private ComputeBuffer _materialBuffer;
     private ComputeBuffer _lightBuffer;
     private RenderTexture _target;
+    private RenderTexture _hdrBuffer;
+    private ComputeBuffer _partialBuffer;
+    private ComputeBuffer _lwaBuffer;
+    private int _kernelLogAvg;
+    private int _kernelToneMap;
     private int _triangleCount;
     private int _lightCount;
     private Texture2D _atlasTexture;
+
+    [Header("Tone Reproduction")]
+    public float ldMax = 100f;
     //Debug
     private float _deltaTime = 0.0f;
     private float _updateInterval = 0.5f; // update every 0.5 seconds
@@ -65,6 +73,9 @@ public class RTMain : MonoBehaviour
 
     void Start()
     {
+        _kernelLogAvg  = rayTracerShader.FindKernel("CSLogAvg");
+        _kernelToneMap = rayTracerShader.FindKernel("CSToneMap");
+        _lwaBuffer     = new ComputeBuffer(1, sizeof(float));
         BuildBuffers();
     }
 
@@ -217,7 +228,7 @@ public class RTMain : MonoBehaviour
 
     private void Render()
     {
-        // Ensure the render texture is set up
+        // Ensure the render textures and reduction buffers are set up
         if (_target == null || _target.width != Screen.width || _target.height != Screen.height)
         {
             if (_target != null) _target.Release();
@@ -225,16 +236,27 @@ public class RTMain : MonoBehaviour
             _target.enableRandomWrite = true;
             _target.Create();
 
+            if (_hdrBuffer != null) _hdrBuffer.Release();
+            _hdrBuffer = new RenderTexture(Screen.width, Screen.height, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear);
+            _hdrBuffer.enableRandomWrite = true;
+            _hdrBuffer.Create();
+
+            _partialBuffer?.Release();
+            int pgx = Mathf.CeilToInt(Screen.width / 8.0f);
+            int pgy = Mathf.CeilToInt(Screen.height / 8.0f);
+            _partialBuffer = new ComputeBuffer(pgx * pgy, sizeof(float) * 2);
+
             if (outputImage != null)
-            {
                 outputImage.texture = _target;
-            }
         }
 
         float fovRad = cam.fieldOfView * Mathf.Deg2Rad;
         float f = 1.0f / Mathf.Tan(fovRad / 2.0f);
 
-        // Set the target texture for the compute shader every frame
+        int gx = Mathf.CeilToInt(Screen.width / 8.0f);
+        int gy = Mathf.CeilToInt(Screen.height / 8.0f);
+
+        // --- Kernel 1: CSMain — ray trace + per-tile log-lum partial reduce ---
         int kernel = rayTracerShader.FindKernel("CSMain");
         rayTracerShader.SetMatrix("_CameraToWorld", cam.cameraToWorldMatrix);
         rayTracerShader.SetVector("_WorldSpaceCameraPos", cam.transform.position);
@@ -245,15 +267,27 @@ public class RTMain : MonoBehaviour
         rayTracerShader.SetBuffer(kernel, "_LightSources", _lightBuffer);
         rayTracerShader.SetInt("_TriangleCount", _triangleCount);
         rayTracerShader.SetInt("_LightCount", _lightCount);
-        rayTracerShader.SetTexture(kernel, "Result", _target);
         rayTracerShader.SetVector("_Time", new Vector4(Time.time / 20f, Time.time, Time.time * 2f, Time.time * 3f));
+        rayTracerShader.SetInt("_NumGroupsX", gx);
+        rayTracerShader.SetInt("_NumGroups", gx * gy);
+        rayTracerShader.SetTexture(kernel, "_HDRBuffer", _hdrBuffer);
+        rayTracerShader.SetBuffer(kernel, "_PartialBuffer", _partialBuffer);
+        rayTracerShader.SetBuffer(kernel, "_LwaBuffer", _lwaBuffer);
         if (_atlasTexture != null)
             rayTracerShader.SetTexture(kernel, "_MainTexAtlas", _atlasTexture);
+        rayTracerShader.Dispatch(kernel, gx, gy, 1);
 
-        // Run the compute shader
-        int threadGroupsX = Mathf.CeilToInt(Screen.width / 8.0f);
-        int threadGroupsY = Mathf.CeilToInt(Screen.height / 8.0f);
-        rayTracerShader.Dispatch(kernel, threadGroupsX, threadGroupsY, 1);
+        // --- Kernel 2: CSLogAvg — reduce partial sums → Lwa ---
+        rayTracerShader.SetBuffer(_kernelLogAvg, "_PartialBuffer", _partialBuffer);
+        rayTracerShader.SetBuffer(_kernelLogAvg, "_LwaBuffer", _lwaBuffer);
+        rayTracerShader.Dispatch(_kernelLogAvg, 1, 1, 1);
+
+        // --- Kernel 3: CSToneMap — Ward tone map _HDRBuffer → Result ---
+        rayTracerShader.SetFloat("_LdMax", ldMax);
+        rayTracerShader.SetTexture(_kernelToneMap, "_HDRBuffer", _hdrBuffer);
+        rayTracerShader.SetBuffer(_kernelToneMap, "_LwaBuffer", _lwaBuffer);
+        rayTracerShader.SetTexture(_kernelToneMap, "Result", _target);
+        rayTracerShader.Dispatch(_kernelToneMap, gx, gy, 1);
 
         //Debug.Log("Rendered with " + _triangleCount + " triangles.");
     }
@@ -269,6 +303,9 @@ public class RTMain : MonoBehaviour
         if (_materialBuffer != null) { _materialBuffer.Release(); _materialBuffer = null; }
         if (_meshBuffer != null) { _meshBuffer.Release(); _meshBuffer = null; }
         if (_lightBuffer != null) { _lightBuffer.Release(); _lightBuffer = null; }
+        if (_partialBuffer != null) { _partialBuffer.Release(); _partialBuffer = null; }
+        if (_lwaBuffer != null) { _lwaBuffer.Release(); _lwaBuffer = null; }
+        if (_hdrBuffer != null) { _hdrBuffer.Release(); _hdrBuffer = null; }
     }
 
     void OnGUI()

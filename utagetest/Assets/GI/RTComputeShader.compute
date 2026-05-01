@@ -1,5 +1,7 @@
 ﻿// Each #kernel tells which function to compile; you can have many kernels
 #pragma kernel CSMain
+#pragma kernel CSLogAvg
+#pragma kernel CSToneMap
 
 // Create a RenderTexture with enableRandomWrite flag and set it
 // with cs.SetTexture
@@ -72,6 +74,13 @@ StructuredBuffer<Material> _Materials;
 StructuredBuffer<LightSource> _LightSources;
 int _TriangleCount;
 int _LightCount;
+
+RWTexture2D<float4> _HDRBuffer;             // intermediate HDR radiance (written by CSMain, read by CSToneMap)
+RWStructuredBuffer<float2> _PartialBuffer;  // per-group (logLumSum, count)
+RWStructuredBuffer<float>  _LwaBuffer;      // [0] = final world adaptation luminance
+int _NumGroupsX;
+int _NumGroups;
+float _LdMax;
 
 float hash(float2 p)
 {
@@ -289,13 +298,6 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
     float3 T = GetSmoothTangent(hitPos, tri, normal); // u - smoothly interpolated & re-orthogonalized
     float3 B = cross(normal, T); // v
 
-    // Geometric normal for shadow terminator check.
-    // Face-forward: ensure geoNormal agrees with the shading normal hemisphere.
-    // Some mesh triangles have inconsistent winding (especially Unity's Sphere/Plane),
-    // which would cause geoNormal to point inward and incorrectly skip all lighting.
-    float3 geoNormal = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
-    if (dot(geoNormal, normal) < 0) geoNormal = -geoNormal;
-
     //multiple light sources
     for (int j = 0; j < _LightCount; j++)
     {
@@ -309,12 +311,8 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
         float3 L = normalize(lightPos - hitPos); // k1 facing the light source
         float3 H = normalize(L + viewDir); // k3 halfway vector
 
-        // Shadow terminator fix: skip lights that are below the geometric horizon.
-        // Smooth normals can disagree with geometric normals at triangle edges,
-        // causing light to "leak" through the surface and creating shard-like artifacts.
-        if (dot(geoNormal, L) <= 0.0) continue;
-
-        // dot products — skip lights where smooth normal also faces away
+        // Use smooth normal to determine visibility — naturally produces smooth terminator.
+        // Geometric normal checks cause per-triangle hard cuts and color block artifacts.
         float rawDotNL = dot(normal, L);
         if (rawDotNL <= 0.0) continue;
 
@@ -367,6 +365,54 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
     return irradiance;
 }
 
+// --- CSLogAvg: reduces _PartialBuffer (per-tile log-lum partial sums) → _LwaBuffer[0] ---
+groupshared float2 _SharedPartial[256];
+
+[numthreads(256, 1, 1)]
+void CSLogAvg(uint groupIndex : SV_GroupIndex)
+{
+    // Each thread accumulates multiple entries (stride = 256)
+    float2 localSum = float2(0.0, 0.0);
+    for (uint i = groupIndex; i < (uint)_NumGroups; i += 256)
+        localSum += _PartialBuffer[i];
+    _SharedPartial[groupIndex] = localSum;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel reduce 256 → 1
+    if (groupIndex < 128) { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 128]; } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 64)  { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 64];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 32)  { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 32];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 16)  { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 16];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 8)   { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 8];   } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 4)   { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 4];   } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 2)   { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 2];   } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 1)   { _SharedPartial[groupIndex] += _SharedPartial[groupIndex + 1];   } GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex == 0)
+        _LwaBuffer[0] = exp(_SharedPartial[0].x / max(_SharedPartial[0].y, 1.0));
+}
+
+// --- CSToneMap: applies Ward (1994) tone reproduction using computed Lwa ---
+[numthreads(8, 8, 1)]
+void CSToneMap(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    Result.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+
+    float3 radiance = _HDRBuffer[id.xy].rgb;
+    float Lw  = dot(radiance, float3(0.2126, 0.7152, 0.0722));
+    float Lwa = _LwaBuffer[0];
+
+    // Ward scale factor: sf = ((1.219 + (LdMax/2)^0.4) / (1.219 + Lwa^0.4))^2.5
+    float sfNum = 1.219 + pow(_LdMax / 2.0, 0.4);
+    float sfDen = 1.219 + pow(max(Lwa, EPSILON), 0.4);
+    float sf    = pow(sfNum / sfDen, 2.5);
+    float Ld    = clamp(sf * Lw, 0.0, 1.0);
+
+    // Scale RGB to preserve hue/saturation
+    Result[id.xy] = float4(radiance * (Ld / max(Lw, EPSILON)), 1);
+}
 
 float3 TraceRay(float3 rayOrigin, float3 rayDirection)
 {
@@ -451,23 +497,48 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
     return irradiance;
 }
 
+groupshared float2 _SharedLum[64]; // 8*8 threads per group
+
 [numthreads(8, 8, 1)]
-void CSMain(uint3 id : SV_DispatchThreadID)
+void CSMain(uint3 id         : SV_DispatchThreadID,
+            uint3 groupId    : SV_GroupID,
+            uint  groupIndex : SV_GroupIndex)
 {
     uint width, height;
-    Result.GetDimensions(width, height);
-    if (id.x >= width || id.y >= height)
-        return;
-    
+    _HDRBuffer.GetDimensions(width, height);
+
+    bool inBounds = (id.x < width && id.y < height);
     float3 totalIrradiance = float3(0, 0, 0);
-    float2 subPixelOffset = 0.5;
-    float2 uv = float2((id.xy + subPixelOffset) / float2(width, height) * 2.0 - 1.0);
-    
-    float3 rayOriginWS = _WorldSpaceCameraPos;
-    float3 rayDirectionCS = float3(uv.x * _AspectRatio, uv.y, -_FocalLength); // shot ray through pixel, in -Z direction
-    float3 rayDirectionWS = normalize(mul(_CameraToWorld, float4(rayDirectionCS, 0)).xyz);
-    totalIrradiance += TraceRay(rayOriginWS, rayDirectionWS);
-    
-    //totalIrradiance = totalIrradiance / (totalIrradiance + float3(1, 1, 1)); // simple tone mapping
-    Result[id.xy] = float4(totalIrradiance, 1);
+
+    if (inBounds)
+    {
+        float2 subPixelOffset = 0.5;
+        float2 uv = float2((id.xy + subPixelOffset) / float2(width, height) * 2.0 - 1.0);
+
+        float3 rayOriginWS    = _WorldSpaceCameraPos;
+        float3 rayDirectionCS = float3(uv.x * _AspectRatio, uv.y, -_FocalLength);
+        float3 rayDirectionWS = normalize(mul(_CameraToWorld, float4(rayDirectionCS, 0)).xyz);
+        totalIrradiance = TraceRay(rayOriginWS, rayDirectionWS);
+
+        _HDRBuffer[id.xy] = float4(totalIrradiance, 1);
+    }
+
+    // Per-tile log-luminance reduction for Ward Lwa
+    float lum = dot(totalIrradiance, float3(0.2126, 0.7152, 0.0722));
+    _SharedLum[groupIndex] = inBounds ? float2(log(max(lum, 0.0001)), 1.0) : float2(0.0, 0.0);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel reduce 64 → 1
+    if (groupIndex < 32) { _SharedLum[groupIndex] += _SharedLum[groupIndex + 32]; } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 16) { _SharedLum[groupIndex] += _SharedLum[groupIndex + 16]; } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 8)  { _SharedLum[groupIndex] += _SharedLum[groupIndex + 8];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 4)  { _SharedLum[groupIndex] += _SharedLum[groupIndex + 4];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 2)  { _SharedLum[groupIndex] += _SharedLum[groupIndex + 2];  } GroupMemoryBarrierWithGroupSync();
+    if (groupIndex < 1)  { _SharedLum[groupIndex] += _SharedLum[groupIndex + 1];  } GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex == 0)
+    {
+        uint gi = groupId.y * (uint)_NumGroupsX + groupId.x;
+        _PartialBuffer[gi] = _SharedLum[0];
+    }
 }
