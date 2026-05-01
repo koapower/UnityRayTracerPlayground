@@ -33,9 +33,9 @@ struct Material
 struct Triangle
 {
     float3 v0, v1, v2;
-    float3 t0, t1, t2; // Vertex tangents
+    float3 t0, t1, t2; // Vertex tangents (local space)
     float2 uv0, uv1, uv2;
-    float3 n0, n1, n2; // Vertex normals
+    float3 n0, n1, n2; // Vertex normals (local space)
     int materialIndex;
     float padding;
 };
@@ -47,7 +47,7 @@ struct BVHNode
     int leftChild;   // index of left child; -1 if leaf
     float3 aabbMax;
     int rightChild;  // index of right child; -1 if leaf
-    int triStart;    // leaf: first triangle index in _Triangles
+    int triStart;    // leaf: first triangle index relative to inst.triOffset
     int triCount;    // leaf: > 0; internal node: 0
     float2 padding;
 };
@@ -58,6 +58,20 @@ struct LightSource //Point light
     float intensity;
     float3 color;
     float padding;
+};
+
+// TLAS instance — one per MeshFilter, updated every frame with current transform.
+// worldToLocal: transforms ray origin/direction to object (local) space
+// normalMatrix: = worldToLocal^T, transforms normals from local to world space
+// Total: 64 + 64 + 4 + 4 + 4 + 4 = 144 bytes, matches RTMain.cs TLASInstance exactly
+struct TLASInstance
+{
+    float4x4 worldToLocal;
+    float4x4 normalMatrix;
+    int blasRootNode;  // root node index in global _BVHNodes
+    int triOffset;     // start of this object's triangles in global _Triangles
+    int materialIndex; // (unused in shader — tri.materialIndex stores global material index)
+    float pad;
 };
 
 struct HitRecord
@@ -72,6 +86,7 @@ static const float SHADOW_BIAS = 0.001;
 static const float MAX_TRACE_DISTANCE = 1e30;
 static const int MAX_BOUNCES = 6;
 static const float EPSILON = 0.0001;
+static const float SMALLER_EPSILON = 1e-8;
 static const float PI = 3.14159265359;
 
 Texture2D<float4> _MainTexAtlas;
@@ -81,12 +96,14 @@ float4x4 _CameraToWorld;
 float3 _WorldSpaceCameraPos;
 float _FocalLength;
 float _AspectRatio;
-StructuredBuffer<Triangle>   _Triangles;
-StructuredBuffer<Material>   _Materials;
+StructuredBuffer<Triangle>    _Triangles;
+StructuredBuffer<Material>    _Materials;
 StructuredBuffer<LightSource> _LightSources;
-StructuredBuffer<BVHNode>    _BVHNodes;
+StructuredBuffer<BVHNode>     _BVHNodes;
+StructuredBuffer<TLASInstance> _TLASInstances;
 int _TriangleCount;
 int _LightCount;
+int _InstanceCount;
 
 RWTexture2D<float4> _HDRBuffer;             // intermediate HDR radiance (written by CSMain, read by CSToneMap)
 RWStructuredBuffer<float2> _PartialBuffer;  // per-group (logLumSum, count)
@@ -154,52 +171,65 @@ float2 RayAABBIntersect(float3 ro, float3 rdInv, float3 bMin, float3 bMax)
     return float2(tNear, tFar);
 }
 
-// BVH-accelerated closest intersection.
-// Traverses the BVH iteratively using a small stack, tests triangles only at leaves.
-bool FindClosestIntersect(float3 rayOrigin, float3 rayDirection, float maxT, out float hitT, out int hitTriangleIndex)
+// Two-level BVH intersection: outer TLAS loop, inner per-instance BLAS traversal.
+// Ray is transformed to each object's local space for BLAS traversal.
+// t values are preserved across spaces (parametric t is coordinate-system invariant).
+bool FindClosestIntersect(float3 rayOrigin, float3 rayDirection, float maxT,
+                          out float hitT, out int hitTriangleIndex, out int hitInstanceIndex)
 {
     hitT = maxT;
     hitTriangleIndex = -1;
+    hitInstanceIndex = -1;
 
-    float3 rdInv = float3(1.0 / rayDirection.x, 1.0 / rayDirection.y, 1.0 / rayDirection.z);
-
-    // Explicit stack — depth 64 handles trees up to ~65 k leaves (4 tris each)
-    int stack[64];
-    int stackTop = 0;
-    stack[0] = 0; // root node index
-    stackTop = 1;
-
-    [loop]
-    while (stackTop > 0)
+    for (int instIdx = 0; instIdx < _InstanceCount; instIdx++)
     {
-        int nodeIdx = stack[--stackTop];
-        BVHNode node = _BVHNodes[nodeIdx];
+        TLASInstance inst = _TLASInstances[instIdx];
 
-        // AABB rejection
-        float2 aabbT = RayAABBIntersect(rayOrigin, rdInv, node.aabbMin, node.aabbMax);
-        if (aabbT.y < 0.001 || aabbT.x > aabbT.y || aabbT.x > hitT)
-            continue;
+        // Transform ray to object (local) space.
+        // mul(M, float4(v,1)) computes M*v (column-major, matches Unity Matrix4x4 raw layout).
+        // The parametric t value is preserved: localOrigin + t*localDir maps back to worldOrigin + t*worldDir.
+        float3 localO   = mul(inst.worldToLocal, float4(rayOrigin,    1)).xyz;
+        float3 localD   = mul(inst.worldToLocal, float4(rayDirection, 0)).xyz;
+        float3 localInv = 1.0 / localD;
 
-        if (node.triCount > 0)
+        // Traverse this instance's BLAS starting at blasRootNode
+        int stack[64];
+        int stackTop = 0;
+        stack[stackTop++] = inst.blasRootNode;
+
+        [loop]
+        while (stackTop > 0)
         {
-            // Leaf: test each triangle
-            [loop]
-            for (int i = node.triStart; i < node.triStart + node.triCount; i++)
+            int nodeIdx = stack[--stackTop];
+            BVHNode node = _BVHNodes[nodeIdx];
+
+            // AABB rejection in local space
+            float2 aabbT = RayAABBIntersect(localO, localInv, node.aabbMin, node.aabbMax);
+            if (aabbT.y < 0.001 || aabbT.x > aabbT.y || aabbT.x > hitT)
+                continue;
+
+            if (node.triCount > 0)
             {
-                Triangle tri = _Triangles[i];
-                float t = RayTriangleIntersect(rayOrigin, rayDirection, tri.v0, tri.v1, tri.v2);
-                if (t > 0.001 && t < hitT)
+                // Leaf: test each triangle (indices are relative to inst.triOffset)
+                [loop]
+                for (int k = node.triStart; k < node.triStart + node.triCount; k++)
                 {
-                    hitT = t;
-                    hitTriangleIndex = i;
+                    Triangle tri = _Triangles[inst.triOffset + k];
+                    float t = RayTriangleIntersect(localO, localD, tri.v0, tri.v1, tri.v2);
+                    if (t > 0.001 && t < hitT)
+                    {
+                        hitT = t;
+                        hitTriangleIndex = inst.triOffset + k;
+                        hitInstanceIndex = instIdx;
+                    }
                 }
             }
-        }
-        else
-        {
-            // Internal: push both children; near child last so it's popped first
-            stack[stackTop++] = node.rightChild;
-            stack[stackTop++] = node.leftChild;
+            else
+            {
+                // Internal: push both children; near child last so it's popped first
+                stack[stackTop++] = node.rightChild;
+                stack[stackTop++] = node.leftChild;
+            }
         }
     }
 
@@ -298,7 +328,7 @@ float3 GetDiffuseColor(Material mat, HitRecord rec)
 
 float3 GetSmoothNormal(float3 hitPos, Triangle tri)
 {
-    // Compute barycentric coordinates for hit point
+    // Compute barycentric coordinates for hit point (all in the same local space)
     float3 e1 = tri.v1 - tri.v0;
     float3 e2 = tri.v2 - tri.v0;
     float3 e3 = hitPos - tri.v0;
@@ -310,7 +340,7 @@ float3 GetSmoothNormal(float3 hitPos, Triangle tri)
     float d21 = dot(e3, e2);
     float denom = d00 * d11 - d01 * d01;
 
-    if (abs(denom) < EPSILON)
+    if (abs(denom) < SMALLER_EPSILON)
     {
         // Degenerate triangle - return geometric normal
         return normalize(cross(e1, e2));
@@ -320,10 +350,8 @@ float3 GetSmoothNormal(float3 hitPos, Triangle tri)
     float w = (d00 * d21 - d01 * d20) / denom;
     float u = 1.0 - v - w;
 
-    // Interpolate vertex normals using barycentric coordinates
     float3 smoothNormal = u * tri.n0 + v * tri.n1 + w * tri.n2;
 
-    // Normalize the result
     return normalize(smoothNormal);
 }
 
@@ -349,17 +377,15 @@ float3 GetSmoothTangent(float3 hitPos, Triangle tri, float3 normal)
     return normalize(rawT - dot(rawT, normal) * normal);
 }
 
-float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Material mat, float2 uv, Triangle tri)
+// Direct lighting with Ward BRDF.
+// T and B must be pre-computed world-space tangent and bitangent, orthogonal to normal.
+float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Material mat, float2 uv, float3 T, float3 B)
 {
     HitRecord rec = { hitPos, normal, uv, 0 };
     float3 activeDiffuse = GetDiffuseColor(mat, rec);
 
     // phong ambient
     float3 irradiance = mat.ambient * mat.ka;
-
-    // tangent space (for Ward BRDF)
-    float3 T = GetSmoothTangent(hitPos, tri, normal); // u - smoothly interpolated & re-orthogonalized
-    float3 B = cross(normal, T); // v
 
     //multiple light sources
     for (int j = 0; j < _LightCount; j++)
@@ -374,8 +400,6 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
         float3 L = normalize(lightPos - hitPos); // k1 facing the light source
         float3 H = normalize(L + viewDir); // k3 halfway vector
 
-        // Use smooth normal to determine visibility — naturally produces smooth terminator.
-        // Geometric normal checks cause per-triangle hard cuts and color block artifacts.
         float rawDotNL = dot(normal, L);
         if (rawDotNL <= 0.0) continue;
 
@@ -387,31 +411,28 @@ float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Mater
         float dotHB = dot(H, B);
 
         // specular (Ward anisotropic BRDF)
-        // specularF0 = mat.specular * mat.ks, used as Fresnel F0 for energy conservation
         float3 specularF0 = mat.specular * mat.ks;
         float denom = 1.0 - dotNH * dotNH;
         float exponent = (mat.nu * dotHT * dotHT + mat.nv * dotHB * dotHB) / max(denom, EPSILON);
         float specNum = sqrt((mat.nu + 1) * (mat.nv + 1)) * pow(dotNH, exponent);
-        // Clamp denominator to prevent specular spikes at grazing angles (Ward BRDF instability)
         float specDen = max(8.0 * PI * dotHL * max(dotNL, dotNV), EPSILON);
-        float specTerm = min(specNum / specDen, 1e4); // hard clamp as safety net
+        float specTerm = min(specNum / specDen, 1e4);
 
-        // Fresnel (Schlick approximation using F0)
+        // Fresnel (Schlick approximation)
         float3 F = specularF0 + (1.0 - specularF0) * pow(1.0 - dotHL, 5);
         float3 specularResult = F * specTerm;
 
         // diffuse (Burley / Gotanda energy-conserving diffuse)
-        // (1 - specularF0) ensures energy conservation with specular
         float diffuseFactor = (1.0 - pow(1.0 - dotNL / 2.0, 5)) * (1.0 - pow(1.0 - dotNV / 2.0, 5));
         float3 diffuseResult = (28.0 * activeDiffuse / (23.0 * PI)) * (1.0 - specularF0) * diffuseFactor;
 
-        // Shadow Ray — transparent objects let light through proportionally
+        // Shadow Ray
         float shadowAttenuation = 1.0;
-        float3 shadowOrigin = hitPos + normal * SHADOW_BIAS; // avoid self-intersection
+        float3 shadowOrigin = hitPos + normal * SHADOW_BIAS;
         {
             float shadowT;
-            int shadowTriIndex;
-            bool shadowHit = FindClosestIntersect(shadowOrigin, L, distToLight, shadowT, shadowTriIndex);
+            int shadowTriIndex, shadowInstIndex;
+            bool shadowHit = FindClosestIntersect(shadowOrigin, L, distToLight, shadowT, shadowTriIndex, shadowInstIndex);
             if (shadowHit && shadowT > SHADOW_BIAS && shadowT < distToLight)
             {
                 Material shadowMat = _Materials[_Triangles[shadowTriIndex].materialIndex];
@@ -516,77 +537,91 @@ void CSToneMap(uint3 id : SV_DispatchThreadID)
 
 float3 TraceRay(float3 rayOrigin, float3 rayDirection)
 {
-    float3 currentOrigin = rayOrigin;
+    float3 currentOrigin    = rayOrigin;
     float3 currentDirection = rayDirection;
     float3 throughput = float3(1, 1, 1);
     float3 irradiance = float3(0, 0, 0);
+
     for (int bounce = 0; bounce < MAX_BOUNCES; bounce++)
     {
-        // calculate intersection with triangles
-        float closestT = 1e30;
-        int hitTriangleIndex = -1;
-        bool hit = FindClosestIntersect(currentOrigin, currentDirection, MAX_TRACE_DISTANCE, closestT, hitTriangleIndex);
+        float closestT        = 1e30;
+        int   hitTriangleIndex = -1;
+        int   hitInstanceIndex = -1;
+        bool  hit = FindClosestIntersect(currentOrigin, currentDirection, MAX_TRACE_DISTANCE,
+                                         closestT, hitTriangleIndex, hitInstanceIndex);
 
-        if (!hit || hitTriangleIndex == -1) // no hit
+        if (!hit || hitTriangleIndex == -1)
         {
-            //irradiance += throughput * float3(0.5, 0.7, 1.0); //blueish sky
-            //do nothing to irradiance = black sky
+            irradiance += throughput * float3(0.5, 0.7, 1.0); // blueish sky
             break;
         }
 
-        Triangle tri = _Triangles[hitTriangleIndex];
-        Material mat = _Materials[tri.materialIndex];
+        Triangle    tri  = _Triangles[hitTriangleIndex];
+        TLASInstance inst = _TLASInstances[hitInstanceIndex];
+        Material    mat  = _Materials[tri.materialIndex];
+
+        // World-space hit position
         float3 hitPos = currentOrigin + closestT * currentDirection;
-        float2 uv = GetInterpolatedUV(hitPos, tri);
-        // normal
-        float3 geometricNormal = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)); //not smoothed
-        float3 shadingNormal = GetSmoothNormal(hitPos, tri); //default using smoothed normal
+        // Local-space hit position for barycentric computations (normals, tangents, UVs)
+        float3 localHitPos = mul(inst.worldToLocal, float4(hitPos, 1)).xyz;
+
+        float2 uv = GetInterpolatedUV(localHitPos, tri);
+
+        // Compute smooth normal in local space, then transform to world space.
+        // normalMatrix = worldToLocal^T = (M^{-1})^T where M = localToWorld → correct normal transform.
+        float3 localNormal   = GetSmoothNormal(localHitPos, tri);
+        float3 shadingNormal = normalize(mul((float3x3)inst.normalMatrix, localNormal));
+
+        // Compute tangent in local space, transform to world space.
+        // Using normalMatrix is exact for uniform scale and rotation; Gram-Schmidt corrects any residual skew.
+        float3 localTangent = GetSmoothTangent(localHitPos, tri, localNormal);
+        float3 T = normalize(mul((float3x3)inst.normalMatrix, localTangent));
+        T = normalize(T - dot(T, shadingNormal) * shadingNormal); // world-space re-orthogonalization
+        float3 B = cross(shadingNormal, T);
 
         // view (hitpoint to cam)
-        float3 V = normalize(-currentDirection); // k2
+        float3 V = normalize(-currentDirection);
+
         // Direct lighting is scaled by (1 - kTransmission): fully transparent surfaces contribute no diffuse/ambient
         float directWeight = 1.0 - mat.kTransmission;
-        irradiance += throughput * directWeight * ComputeDirectLighting(hitPos, shadingNormal, V, mat, uv, tri);
+        irradiance += throughput * directWeight * ComputeDirectLighting(hitPos, shadingNormal, V, mat, uv, T, B);
 
-        //reflection / refraction
+        // reflection / refraction
         if (mat.kTransmission > 0)
         {
             float cosTheta = dot(currentDirection, shadingNormal);
             float eta1, eta2;
-            // cosTheta < 0: ray direction opposes outward normal → outside to inside
-            // cosTheta > 0: ray direction aligns with outward normal → inside to outside
-            if(cosTheta < 0) // outside to inside
+            if (cosTheta < 0) // outside to inside
             {
                 eta1 = 1.0; // air
-                eta2 = mat.ior; // material
+                eta2 = mat.ior;
             }
             else // inside to outside
             {
                 eta1 = mat.ior;
                 eta2 = 1.0;
-                shadingNormal = -shadingNormal; // flip normal to point into incident medium
+                shadingNormal = -shadingNormal;
             }
             float eta = eta1 / eta2;
             float3 refractedDir = refract(currentDirection, shadingNormal, eta);
-            //cosTheta = abs(cosTheta); // fresnel needs this
 
-            if (length(refractedDir) == 0) // Total internal reflection, treat as reflection
+            if (length(refractedDir) == 0) // Total internal reflection
             {
                 currentDirection = reflect(currentDirection, shadingNormal);
-                currentOrigin = hitPos + shadingNormal * SHADOW_BIAS;
+                currentOrigin    = hitPos + shadingNormal * SHADOW_BIAS;
                 throughput *= mat.kTransmission;
             }
             else
             {
                 currentDirection = refractedDir;
-                currentOrigin = hitPos - shadingNormal * SHADOW_BIAS; // move slightly inside to avoid self-intersection
+                currentOrigin    = hitPos - shadingNormal * SHADOW_BIAS;
                 throughput *= mat.kTransmission;
             }
         }
         else if (mat.kReflection > 0)
         {
             currentDirection = reflect(currentDirection, shadingNormal);
-            currentOrigin = hitPos + shadingNormal * SHADOW_BIAS;
+            currentOrigin    = hitPos + shadingNormal * SHADOW_BIAS;
             throughput *= mat.kReflection;
         }
         else
