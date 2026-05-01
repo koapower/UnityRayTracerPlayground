@@ -1,0 +1,473 @@
+﻿// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+
+// Create a RenderTexture with enableRandomWrite flag and set it
+// with cs.SetTexture
+RWTexture2D<float4> Result;
+
+struct Material
+{
+    float4 uvRect; // x: OffsetX, y: OffsetY, z: ScaleX, w: ScaleY
+    int materialType;
+    float3 ambient;
+    float ka;
+    float3 diffuse;
+    float kd;
+    float3 specular;
+    float ks;
+    float shininess;
+    float nu;
+    float nv;
+    float kReflection;
+    float kTransmission;
+    
+    float3 checkerBoardColorA;
+    float3 checkerBoardColorB;
+    float2 checkerBoardFrequency;
+    
+    float ior;
+};
+
+struct Triangle
+{
+    float3 v0, v1, v2;
+    float3 t0, t1, t2; // Vertex tangents
+    float2 uv0, uv1, uv2;
+    float3 n0, n1, n2; // Vertex normals
+    int materialIndex;
+    float padding;
+};
+
+struct LightSource //Point light 
+{
+    float3 position;
+    float intensity;
+    float3 color;
+    float padding;
+};
+
+struct HitRecord
+{
+    float3 p;
+    float3 normal;
+    float2 uv;
+    float t;
+};
+
+static const float SHADOW_BIAS = 0.001;
+static const float MAX_TRACE_DISTANCE = 1e30;
+static const int MAX_BOUNCES = 6;
+static const float EPSILON = 0.0001;
+static const float PI = 3.14159265359;
+
+Texture2D<float4> _MainTexAtlas;
+SamplerState sampler_MainTexAtlas;
+float4 _Time;
+float4x4 _CameraToWorld;
+float3 _WorldSpaceCameraPos;
+float _FocalLength;
+float _AspectRatio;
+StructuredBuffer<Triangle> _Triangles;
+StructuredBuffer<Material> _Materials;
+StructuredBuffer<LightSource> _LightSources;
+int _TriangleCount;
+int _LightCount;
+
+float hash(float2 p)
+{
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float noise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f); // Smoothstep
+
+    float a = hash(i);
+    float b = hash(i + float2(1.0, 0.0));
+    float c = hash(i + float2(0.0, 1.0));
+    float d = hash(i + float2(1.0, 1.0));
+
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Möller-Trumbore collision algorithm
+float RayTriangleIntersect(float3 ro, float3 rd, float3 v0, float3 v1, float3 v2)
+{
+    float3 e1 = v1 - v0;
+    float3 e2 = v2 - v0;
+    float3 pvec = cross(rd, e2);
+    float det = dot(e1, pvec);
+    if (abs(det) < 0.0001)
+        return -1.0;
+    float invDet = 1.0 / det;
+    float3 tvec = ro - v0;
+    float u = dot(tvec, pvec) * invDet;
+    if (u < 0.0 || u > 1.0)
+        return -1.0;
+    float3 qvec = cross(tvec, e1);
+    float v = dot(rd, qvec) * invDet;
+    if (v < 0.0 || u + v > 1.0)
+        return -1.0;
+    return dot(e2, qvec) * invDet;
+}
+
+bool FindClosestIntersect(float3 rayOrigin, float3 rayDirection, float maxT, out float hitT, out int hitTriangleIndex)
+{
+    // calculate intersection with triangles
+    hitT = maxT;
+    hitTriangleIndex = -1;
+    
+    for (int i = 0; i < _TriangleCount; i++)
+    {
+        Triangle tri = _Triangles[i];
+        float t = RayTriangleIntersect(rayOrigin, rayDirection, tri.v0, tri.v1, tri.v2);
+        if (t > 0.001 && t < hitT) //0.001 to avoid self-intersection
+        {
+            hitT = t;
+            hitTriangleIndex = i;
+        }
+    }
+    return hitTriangleIndex != -1;
+}
+
+float2 GetInterpolatedUV(float3 p, Triangle tri)
+{
+    // barycentric coord
+    float3 v0 = tri.v1 - tri.v0, v1 = tri.v2 - tri.v0, v2 = p - tri.v0;
+    float d00 = dot(v0, v0);
+    float d01 = dot(v0, v1);
+    float d11 = dot(v1, v1);
+    float d20 = dot(v2, v0);
+    float d21 = dot(v2, v1);
+    float denom = d00 * d11 - d01 * d01;
+    
+    // v->v1, w->v2
+    float v = (d11 * d20 - d01 * d21) / denom;
+    float w = (d00 * d21 - d01 * d20) / denom;
+    float u = 1.0f - v - w; // u->v0
+    
+    return u * tri.uv0 + v * tri.uv1 + w * tri.uv2;
+}
+
+float3 GetDiffuseColor(Material mat, HitRecord rec)
+{
+    //checkerboard
+    if (mat.materialType == 1)
+    {
+        float2 p = rec.uv * mat.checkerBoardFrequency;
+        float check = floor(p.x) + floor(p.y);
+        float n = noise(rec.uv * 500.0);
+        float3 baseColor = (int(abs(check)) % 2 == 0) ? mat.checkerBoardColorA : mat.checkerBoardColorB;
+        return baseColor * (0.8 + 0.4 * n);
+    }
+    // Mandelbrot
+    else if (mat.materialType == 2)
+    {
+        // 0~1 to x -2.0~1.0, y -1.5~1.5
+        float2 c = (rec.uv - 0.5) * 3.0 - float2(0.5, 0);
+        float2 z = float2(0, 0);
+        int iter = 0;
+        const int maxIter = 128;
+
+        [loop]
+        for (iter = 0; iter < maxIter; iter++)
+        {
+            // z = z^2 + c
+            float x = (z.x * z.x - z.y * z.y) + c.x;
+            float y = (2.0 * z.x * z.y) + c.y;
+            z = float2(x, y);
+            if (dot(z, z) > 10.0)
+                break;
+        }
+        
+        if (iter == maxIter)
+            return float3(0, 0, 0);
+        
+        //color
+        float smoothIter = iter - log2(log2(dot(z, z))) + 4.0;
+        float t = smoothIter * 0.05;
+        float3 color = 0.5 + 0.5 * cos(3.0 + t * 0.15 + float3(0.0, 0.6, 1.0));
+        
+        return color;
+    }
+    //Procedural Brick
+    else if (mat.materialType == 3)
+    {
+        float2 uv = rec.uv * 10.0; // density
+        
+        // Staggered bricks
+        if (floor(uv.y) % 2 == 0)
+            uv.x += 0.5;
+
+        float2 positionInBrick = frac(uv);
+        float2 edge = step(0.1, positionInBrick); // 0.1 mortar width
+        float isBrick = edge.x * edge.y;
+
+        float3 brickColor = float3(0.6, 0.2, 0.1);
+        float3 mortarColor = float3(0.8, 0.8, 0.8);
+        return lerp(mortarColor, brickColor, isBrick);
+    }
+    //Image mapping
+    else if (mat.materialType == 4)
+    {
+        float2 scrollingUV = rec.uv;
+        scrollingUV.x += _Time.y;
+        float2 atlasUV = mat.uvRect.xy + (frac(scrollingUV) * mat.uvRect.zw);
+        
+        return _MainTexAtlas.SampleLevel(sampler_MainTexAtlas, atlasUV, 0).rgb;
+    }
+
+    return mat.diffuse * mat.kd;
+}
+
+float3 GetSmoothNormal(float3 hitPos, Triangle tri)
+{
+    // Compute barycentric coordinates for hit point
+    float3 e1 = tri.v1 - tri.v0;
+    float3 e2 = tri.v2 - tri.v0;
+    float3 e3 = hitPos - tri.v0;
+
+    float d00 = dot(e1, e1);
+    float d01 = dot(e1, e2);
+    float d11 = dot(e2, e2);
+    float d20 = dot(e3, e1);
+    float d21 = dot(e3, e2);
+    float denom = d00 * d11 - d01 * d01;
+
+    if (abs(denom) < EPSILON)
+    {
+        // Degenerate triangle - return geometric normal
+        return normalize(cross(e1, e2));
+    }
+
+    float v = (d11 * d20 - d01 * d21) / denom;
+    float w = (d00 * d21 - d01 * d20) / denom;
+    float u = 1.0 - v - w;
+
+    // Interpolate vertex normals using barycentric coordinates
+    float3 smoothNormal = u * tri.n0 + v * tri.n1 + w * tri.n2;
+
+    // Normalize the result
+    return normalize(smoothNormal);
+}
+
+float3 GetSmoothTangent(float3 hitPos, Triangle tri, float3 normal)
+{
+    float3 e1 = tri.v1 - tri.v0;
+    float3 e2 = tri.v2 - tri.v0;
+    float3 e3 = hitPos - tri.v0;
+
+    float d00 = dot(e1, e1);
+    float d01 = dot(e1, e2);
+    float d11 = dot(e2, e2);
+    float d20 = dot(e3, e1);
+    float d21 = dot(e3, e2);
+    float denom = d00 * d11 - d01 * d01;
+
+    float v = (d11 * d20 - d01 * d21) / denom;
+    float w = (d00 * d21 - d01 * d20) / denom;
+    float u = 1.0 - v - w;
+
+    float3 rawT = u * tri.t0 + v * tri.t1 + w * tri.t2;
+    // Gram-Schmidt: re-orthogonalize against the smooth normal
+    return normalize(rawT - dot(rawT, normal) * normal);
+}
+
+float3 ComputeDirectLighting(float3 hitPos, float3 normal, float3 viewDir, Material mat, float2 uv, Triangle tri)
+{
+    HitRecord rec = { hitPos, normal, uv, 0 };
+    float3 activeDiffuse = GetDiffuseColor(mat, rec);
+
+    // phong ambient
+    float3 irradiance = mat.ambient * mat.ka;
+
+    // tangent space (for Ward BRDF)
+    float3 T = GetSmoothTangent(hitPos, tri, normal); // u - smoothly interpolated & re-orthogonalized
+    float3 B = cross(normal, T); // v
+
+    // Geometric normal for shadow terminator check.
+    // Face-forward: ensure geoNormal agrees with the shading normal hemisphere.
+    // Some mesh triangles have inconsistent winding (especially Unity's Sphere/Plane),
+    // which would cause geoNormal to point inward and incorrectly skip all lighting.
+    float3 geoNormal = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+    if (dot(geoNormal, normal) < 0) geoNormal = -geoNormal;
+
+    //multiple light sources
+    for (int j = 0; j < _LightCount; j++)
+    {
+        LightSource light = _LightSources[j];
+        float3 lightPos = light.position;
+        float distToLight = length(lightPos - hitPos);
+        float attenuation = 1.0 / (distToLight * distToLight);
+        float3 effectiveLight = light.color * light.intensity * attenuation;
+
+        // prepare the vectors
+        float3 L = normalize(lightPos - hitPos); // k1 facing the light source
+        float3 H = normalize(L + viewDir); // k3 halfway vector
+
+        // Shadow terminator fix: skip lights that are below the geometric horizon.
+        // Smooth normals can disagree with geometric normals at triangle edges,
+        // causing light to "leak" through the surface and creating shard-like artifacts.
+        if (dot(geoNormal, L) <= 0.0) continue;
+
+        // dot products — skip lights where smooth normal also faces away
+        float rawDotNL = dot(normal, L);
+        if (rawDotNL <= 0.0) continue;
+
+        float dotNH = max(dot(normal, H), EPSILON);
+        float dotNV = max(dot(normal, viewDir), 0.0);
+        float dotNL = rawDotNL;
+        float dotHL = max(dot(H, L), EPSILON);
+        float dotHT = dot(H, T);
+        float dotHB = dot(H, B);
+
+        // specular (Ward anisotropic BRDF)
+        // specularF0 = mat.specular * mat.ks, used as Fresnel F0 for energy conservation
+        float3 specularF0 = mat.specular * mat.ks;
+        float denom = 1.0 - dotNH * dotNH;
+        float exponent = (mat.nu * dotHT * dotHT + mat.nv * dotHB * dotHB) / max(denom, EPSILON);
+        float specNum = sqrt((mat.nu + 1) * (mat.nv + 1)) * pow(dotNH, exponent);
+        // Clamp denominator to prevent specular spikes at grazing angles (Ward BRDF instability)
+        float specDen = max(8.0 * PI * dotHL * max(dotNL, dotNV), EPSILON);
+        float specTerm = min(specNum / specDen, 1e4); // hard clamp as safety net
+
+        // Fresnel (Schlick approximation using F0)
+        float3 F = specularF0 + (1.0 - specularF0) * pow(1.0 - dotHL, 5);
+        float3 specularResult = F * specTerm;
+
+        // diffuse (Burley / Gotanda energy-conserving diffuse)
+        // (1 - specularF0) ensures energy conservation with specular
+        float diffuseFactor = (1.0 - pow(1.0 - dotNL / 2.0, 5)) * (1.0 - pow(1.0 - dotNV / 2.0, 5));
+        float3 diffuseResult = (28.0 * activeDiffuse / (23.0 * PI)) * (1.0 - specularF0) * diffuseFactor;
+
+        // Shadow Ray — transparent objects let light through proportionally
+        float shadowAttenuation = 1.0;
+        float3 shadowOrigin = hitPos + normal * SHADOW_BIAS; // avoid self-intersection
+        {
+            float shadowT;
+            int shadowTriIndex;
+            bool shadowHit = FindClosestIntersect(shadowOrigin, L, distToLight, shadowT, shadowTriIndex);
+            if (shadowHit && shadowT > SHADOW_BIAS && shadowT < distToLight)
+            {
+                Material shadowMat = _Materials[_Triangles[shadowTriIndex].materialIndex];
+                shadowAttenuation = shadowMat.kTransmission;
+            }
+        }
+
+        if (shadowAttenuation > 0)
+        {
+            irradiance += shadowAttenuation * (specularResult + diffuseResult) * effectiveLight * dotNL;
+        }
+    }
+
+    return irradiance;
+}
+
+
+float3 TraceRay(float3 rayOrigin, float3 rayDirection)
+{
+    float3 currentOrigin = rayOrigin;
+    float3 currentDirection = rayDirection;
+    float3 throughput = float3(1, 1, 1);
+    float3 irradiance = float3(0, 0, 0);
+    for (int bounce = 0; bounce < MAX_BOUNCES; bounce++)
+    {
+        // calculate intersection with triangles
+        float closestT = 1e30;
+        int hitTriangleIndex = -1;
+        bool hit = FindClosestIntersect(currentOrigin, currentDirection, MAX_TRACE_DISTANCE, closestT, hitTriangleIndex);
+        
+        if (!hit || hitTriangleIndex == -1) // no hit
+        {
+            irradiance += throughput * float3(0.5, 0.7, 1.0); //blueish sky
+            break;
+        }
+        
+        Triangle tri = _Triangles[hitTriangleIndex];
+        Material mat = _Materials[tri.materialIndex];
+        float3 hitPos = currentOrigin + closestT * currentDirection;
+        float2 uv = GetInterpolatedUV(hitPos, tri);
+        // normal
+        float3 geometricNormal = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)); //not smoothed
+        float3 shadingNormal = GetSmoothNormal(hitPos, tri); //default using smoothed normal
+        
+        // view (hitpoint to cam)
+        float3 V = normalize(-currentDirection); // k2
+        // Direct lighting is scaled by (1 - kTransmission): fully transparent surfaces contribute no diffuse/ambient
+        float directWeight = 1.0 - mat.kTransmission;
+        irradiance += throughput * directWeight * ComputeDirectLighting(hitPos, shadingNormal, V, mat, uv, tri);
+
+        //reflection / refraction
+        if (mat.kTransmission > 0)
+        {
+            float cosTheta = dot(currentDirection, shadingNormal);
+            float eta1, eta2;
+            // cosTheta < 0: ray direction opposes outward normal → outside to inside
+            // cosTheta > 0: ray direction aligns with outward normal → inside to outside
+            if(cosTheta < 0) // outside to inside
+            {
+                eta1 = 1.0; // air
+                eta2 = mat.ior; // material
+            }
+            else // inside to outside
+            {
+                eta1 = mat.ior;
+                eta2 = 1.0;
+                shadingNormal = -shadingNormal; // flip normal to point into incident medium
+            }
+            float eta = eta1 / eta2;
+            float3 refractedDir = refract(currentDirection, shadingNormal, eta);
+            //cosTheta = abs(cosTheta); // fresnel needs this
+            
+            if (length(refractedDir) == 0) // Total internal reflection, treat as reflection
+            {
+                currentDirection = reflect(currentDirection, shadingNormal);
+                currentOrigin = hitPos + shadingNormal * SHADOW_BIAS;
+                throughput *= mat.kTransmission;
+            }
+            else
+            {
+                currentDirection = refractedDir;
+                currentOrigin = hitPos - shadingNormal * SHADOW_BIAS; // move slightly inside to avoid self-intersection
+                throughput *= mat.kTransmission;
+            }
+        }
+        else if (mat.kReflection > 0)
+        {
+            currentDirection = reflect(currentDirection, shadingNormal);
+            currentOrigin = hitPos + shadingNormal * SHADOW_BIAS;
+            throughput *= mat.kReflection;
+        }
+        else
+        {
+            break;
+        }
+    }
+    
+    return irradiance;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    Result.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height)
+        return;
+    
+    float3 totalIrradiance = float3(0, 0, 0);
+    float2 subPixelOffset = 0.5;
+    float2 uv = float2((id.xy + subPixelOffset) / float2(width, height) * 2.0 - 1.0);
+    
+    float3 rayOriginWS = _WorldSpaceCameraPos;
+    float3 rayDirectionCS = float3(uv.x * _AspectRatio, uv.y, -_FocalLength); // shot ray through pixel, in -Z direction
+    float3 rayDirectionWS = normalize(mul(_CameraToWorld, float4(rayDirectionCS, 0)).xyz);
+    totalIrradiance += TraceRay(rayOriginWS, rayDirectionWS);
+    
+    //totalIrradiance = totalIrradiance / (totalIrradiance + float3(1, 1, 1)); // simple tone mapping
+    Result[id.xy] = float4(totalIrradiance, 1);
+}
