@@ -1,9 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
-using UnityEngine.Rendering;
 using UnityEngine.UI;
-using Random = UnityEngine.Random;
 
 public class RTMain : MonoBehaviour
 {
@@ -13,6 +11,7 @@ public class RTMain : MonoBehaviour
     private ComputeBuffer _meshBuffer;
     private ComputeBuffer _materialBuffer;
     private ComputeBuffer _lightBuffer;
+    private ComputeBuffer _bvhBuffer;
     private RenderTexture _target;
     private RenderTexture _hdrBuffer;
     private ComputeBuffer _partialBuffer;
@@ -25,24 +24,24 @@ public class RTMain : MonoBehaviour
 
     [Header("Tone Reproduction")]
     public float ldMax = 100f;
-    //Debug
+
     private float _deltaTime = 0.0f;
-    private float _updateInterval = 0.5f; // update every 0.5 seconds
+    private float _updateInterval = 0.5f;
     private float _timer = 0.0f;
 
     struct Triangle
     {
         public Vector3 v0, v1, v2;
-        public Vector3 t0, t1, t2; // Vertex tangents
+        public Vector3 t0, t1, t2;
         public Vector2 uv0, uv1, uv2;
-        public Vector3 n0, n1, n2; // Vertex normals
+        public Vector3 n0, n1, n2;
         public int materialIndex;
         public float padding;
     }
 
     struct Material
     {
-        public Vector4 uvRect; //for mainTex
+        public Vector4 uvRect;
         public int materialType;
         public Vector3 ambient;
         public float ka;
@@ -51,8 +50,8 @@ public class RTMain : MonoBehaviour
         public Vector3 specular;
         public float ks;
         public float shininess;
-        public float nu; // horizontal phong-like exponent
-        public float nv; // vertical phong-like exponent
+        public float nu;
+        public float nv;
         public float kReflection;
         public float kTransmission;
 
@@ -68,7 +67,20 @@ public class RTMain : MonoBehaviour
         public Vector3 position;
         public float intensity;
         public Vector3 color;
-        public float padding; // Padding to align to 16 bytes
+        public float padding;
+    }
+
+    // Flat BVH node — 48 bytes, matches HLSL BVHNode exactly
+    struct BVHNode
+    {
+        public Vector3 aabbMin;
+        public int leftChild;   // index of left child; -1 if leaf
+        public Vector3 aabbMax;
+        public int rightChild;  // index of right child; -1 if leaf
+        public int triStart;    // leaf: first triangle index in _Triangles
+        public int triCount;    // leaf: number of triangles; 0 = internal node
+        public float pad0;
+        public float pad1;
     }
 
     void Start()
@@ -83,17 +95,13 @@ public class RTMain : MonoBehaviour
     {
         _deltaTime += (Time.unscaledDeltaTime - _deltaTime) * 0.1f;
         _timer += Time.unscaledDeltaTime;
-
         if (_timer > _updateInterval)
-        {
             _timer = 0.0f;
-        }
         Render();
     }
 
     private void BuildBuffers()
     {
-        // get all triangles from scene meshes
         List<Triangle> triangles = new List<Triangle>();
         List<Material> materials = new List<Material>();
         List<LightSource> lightSources = new List<LightSource>();
@@ -101,7 +109,6 @@ public class RTMain : MonoBehaviour
         MeshFilter[] filters = FindObjectsByType<MeshFilter>(FindObjectsSortMode.None);
         Light[] lights = FindObjectsByType<Light>(FindObjectsSortMode.None);
 
-        //collect and pack all main textures
         foreach (var filter in filters)
         {
             if (filter.TryGetComponent<RTMaterial>(out var rtMat) && rtMat.mainTexture != null)
@@ -127,12 +134,9 @@ public class RTMain : MonoBehaviour
             Vector4[] tangents = mesh.tangents;
             Vector2[] uvs = mesh.uv;
             Vector3[] normals = mesh.normals;
-            // Local => World
             Matrix4x4 lToW = filter.transform.localToWorldMatrix;
-            // Normals must use the inverse-transpose to stay perpendicular under non-uniform scale
             Matrix4x4 normalMatrix = lToW.inverse.transpose;
 
-            //Material
             Material mat;
             if (filter.TryGetComponent<RTMaterial>(out var rtMat))
             {
@@ -164,7 +168,6 @@ public class RTMain : MonoBehaviour
             }
             else
             {
-                // use default
                 mat = new Material
                 {
                     materialType = 0,
@@ -181,7 +184,6 @@ public class RTMain : MonoBehaviour
             }
             materials.Add(mat);
 
-            // Triangles
             for (int i = 0; i < indices.Length; i += 3)
             {
                 triangles.Add(new Triangle
@@ -189,23 +191,24 @@ public class RTMain : MonoBehaviour
                     v0 = lToW.MultiplyPoint3x4(verts[indices[i]]),
                     v1 = lToW.MultiplyPoint3x4(verts[indices[i + 1]]),
                     v2 = lToW.MultiplyPoint3x4(verts[indices[i + 2]]),
-                    t0 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i]].x, tangents[indices[i]].y, tangents[indices[i]].z)).normalized : Vector3.right,
-                    t1 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i + 1]].x, tangents[indices[i + 1]].y, tangents[indices[i + 1]].z)).normalized : Vector3.right,
-                    t2 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i + 2]].x, tangents[indices[i + 2]].y, tangents[indices[i + 2]].z)).normalized : Vector3.right,
-                    uv0 = (uvs.Length > 0) ? uvs[indices[i]] : Vector2.zero,
+                    t0 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i]].x,     tangents[indices[i]].y,     tangents[indices[i]].z)).normalized     : Vector3.right,
+                    t1 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i+1]].x,   tangents[indices[i+1]].y,   tangents[indices[i+1]].z)).normalized   : Vector3.right,
+                    t2 = (tangents.Length > 0) ? lToW.MultiplyVector(new Vector3(tangents[indices[i+2]].x,   tangents[indices[i+2]].y,   tangents[indices[i+2]].z)).normalized   : Vector3.right,
+                    uv0 = (uvs.Length > 0) ? uvs[indices[i]]     : Vector2.zero,
                     uv1 = (uvs.Length > 0) ? uvs[indices[i + 1]] : Vector2.zero,
                     uv2 = (uvs.Length > 0) ? uvs[indices[i + 2]] : Vector2.zero,
-                    n0 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i]]).normalized : Vector3.up,
-                    n1 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i + 1]]).normalized : Vector3.up,
-                    n2 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i + 2]]).normalized : Vector3.up,
+                    n0 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i]]).normalized     : Vector3.up,
+                    n1 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i+1]]).normalized   : Vector3.up,
+                    n2 = (normals.Length > 0) ? normalMatrix.MultiplyVector(normals[indices[i+2]]).normalized   : Vector3.up,
                     materialIndex = objectIndex
                 });
             }
             objectIndex++;
         }
-        _triangleCount = triangles.Count;
 
-        //material textures
+        // Build BVH on CPU; also reorders the triangles list to match leaf ranges
+        List<BVHNode> bvhNodes = BuildBVH(ref triangles);
+        _triangleCount = triangles.Count;
 
         foreach (var light in lights)
         {
@@ -224,11 +227,106 @@ public class RTMain : MonoBehaviour
         _meshBuffer.SetData(triangles.ToArray());
         _lightBuffer = new ComputeBuffer(lights.Length, System.Runtime.InteropServices.Marshal.SizeOf(typeof(LightSource)));
         _lightBuffer.SetData(lightSources.ToArray());
+        _bvhBuffer = new ComputeBuffer(bvhNodes.Count, System.Runtime.InteropServices.Marshal.SizeOf(typeof(BVHNode)));
+        _bvhBuffer.SetData(bvhNodes.ToArray());
+    }
+
+    // Builds a flat BVH over the triangle list using longest-axis midpoint splits.
+    // Reorders `triangles` in-place so BVH leaf triStart/triCount refer to contiguous ranges.
+    private List<BVHNode> BuildBVH(ref List<Triangle> triangles)
+    {
+        var nodes = new List<BVHNode>();
+        if (triangles.Count == 0) return nodes;
+
+        int[] perm = Enumerable.Range(0, triangles.Count).ToArray();
+        BuildNode(triangles, perm, 0, triangles.Count, nodes);
+
+        // Reorder triangles to match the permutation produced during BVH construction
+        var reordered = new Triangle[triangles.Count];
+        for (int i = 0; i < perm.Length; i++)
+            reordered[i] = triangles[perm[i]];
+        triangles = new List<Triangle>(reordered);
+
+        return nodes;
+    }
+
+    // Recursively builds a BVH node covering perm[start..end).
+    // Returns the index of the created node in `nodes`.
+    private int BuildNode(List<Triangle> tris, int[] perm, int start, int end, List<BVHNode> nodes)
+    {
+        int nodeIndex = nodes.Count;
+        nodes.Add(default); // placeholder; filled in at the end
+
+        // Compute AABB over all triangles in [start, end)
+        Vector3 bMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 bMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+        for (int i = start; i < end; i++)
+        {
+            var tri = tris[perm[i]];
+            bMin = Vector3.Min(bMin, Vector3.Min(tri.v0, Vector3.Min(tri.v1, tri.v2)));
+            bMax = Vector3.Max(bMax, Vector3.Max(tri.v0, Vector3.Max(tri.v1, tri.v2)));
+        }
+
+        int count = end - start;
+        const int MAX_LEAF_TRIS = 4;
+
+        if (count <= MAX_LEAF_TRIS)
+        {
+            nodes[nodeIndex] = new BVHNode
+            {
+                aabbMin = bMin, aabbMax = bMax,
+                leftChild = -1, rightChild = -1,
+                triStart = start, triCount = count
+            };
+            return nodeIndex;
+        }
+
+        // Split along the longest AABB axis at the centroid midpoint
+        Vector3 extent = bMax - bMin;
+        int axis = extent.y > extent.x ? 1 : 0;
+        if (extent.z > (axis == 0 ? extent.x : extent.y)) axis = 2;
+        float mid = axis == 0 ? (bMin.x + bMax.x) * 0.5f
+                  : axis == 1 ? (bMin.y + bMax.y) * 0.5f
+                  :             (bMin.z + bMax.z) * 0.5f;
+
+        // Partition perm so all tris with centroid < mid come before those >= mid
+        int l = start, r = end - 1;
+        while (l <= r)
+        {
+            var tri = tris[perm[l]];
+            float centroid = axis == 0 ? (tri.v0.x + tri.v1.x + tri.v2.x) / 3f
+                           : axis == 1 ? (tri.v0.y + tri.v1.y + tri.v2.y) / 3f
+                           :             (tri.v0.z + tri.v1.z + tri.v2.z) / 3f;
+            if (centroid < mid)
+            {
+                l++;
+            }
+            else
+            {
+                int tmp = perm[l]; perm[l] = perm[r]; perm[r] = tmp;
+                r--;
+            }
+        }
+
+        int split = l;
+        // Fallback: prevent degenerate empty children when all centroids are on one side
+        if (split == start || split == end)
+            split = (start + end) / 2;
+
+        int leftChild  = BuildNode(tris, perm, start, split, nodes);
+        int rightChild = BuildNode(tris, perm, split, end,   nodes);
+
+        nodes[nodeIndex] = new BVHNode
+        {
+            aabbMin = bMin, aabbMax = bMax,
+            leftChild = leftChild, rightChild = rightChild,
+            triStart = 0, triCount = 0
+        };
+        return nodeIndex;
     }
 
     private void Render()
     {
-        // Ensure the render textures and reduction buffers are set up
         if (_target == null || _target.width != Screen.width || _target.height != Screen.height)
         {
             if (_target != null) _target.Release();
@@ -265,6 +363,7 @@ public class RTMain : MonoBehaviour
         rayTracerShader.SetBuffer(kernel, "_Triangles", _meshBuffer);
         rayTracerShader.SetBuffer(kernel, "_Materials", _materialBuffer);
         rayTracerShader.SetBuffer(kernel, "_LightSources", _lightBuffer);
+        rayTracerShader.SetBuffer(kernel, "_BVHNodes", _bvhBuffer);
         rayTracerShader.SetInt("_TriangleCount", _triangleCount);
         rayTracerShader.SetInt("_LightCount", _lightCount);
         rayTracerShader.SetVector("_Time", new Vector4(Time.time / 20f, Time.time, Time.time * 2f, Time.time * 3f));
@@ -288,8 +387,6 @@ public class RTMain : MonoBehaviour
         rayTracerShader.SetBuffer(_kernelToneMap, "_LwaBuffer", _lwaBuffer);
         rayTracerShader.SetTexture(_kernelToneMap, "Result", _target);
         rayTracerShader.Dispatch(_kernelToneMap, gx, gy, 1);
-
-        //Debug.Log("Rendered with " + _triangleCount + " triangles.");
     }
 
     void OnDestroy()
@@ -297,15 +394,15 @@ public class RTMain : MonoBehaviour
         ReleaseBuffers();
     }
 
-    // THIS IS A MUST DO!! ComputeBuffers will not be released automatically.
     void ReleaseBuffers()
     {
         if (_materialBuffer != null) { _materialBuffer.Release(); _materialBuffer = null; }
-        if (_meshBuffer != null) { _meshBuffer.Release(); _meshBuffer = null; }
-        if (_lightBuffer != null) { _lightBuffer.Release(); _lightBuffer = null; }
-        if (_partialBuffer != null) { _partialBuffer.Release(); _partialBuffer = null; }
-        if (_lwaBuffer != null) { _lwaBuffer.Release(); _lwaBuffer = null; }
-        if (_hdrBuffer != null) { _hdrBuffer.Release(); _hdrBuffer = null; }
+        if (_meshBuffer != null)     { _meshBuffer.Release();     _meshBuffer = null; }
+        if (_lightBuffer != null)    { _lightBuffer.Release();    _lightBuffer = null; }
+        if (_bvhBuffer != null)      { _bvhBuffer.Release();      _bvhBuffer = null; }
+        if (_partialBuffer != null)  { _partialBuffer.Release();  _partialBuffer = null; }
+        if (_lwaBuffer != null)      { _lwaBuffer.Release();      _lwaBuffer = null; }
+        if (_hdrBuffer != null)      { _hdrBuffer.Release();      _hdrBuffer = null; }
     }
 
     void OnGUI()

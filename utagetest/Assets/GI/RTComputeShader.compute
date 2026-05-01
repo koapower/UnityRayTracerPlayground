@@ -1,4 +1,4 @@
-﻿// Each #kernel tells which function to compile; you can have many kernels
+// Each #kernel tells which function to compile; you can have many kernels
 #pragma kernel CSMain
 #pragma kernel CSLogAvg
 #pragma kernel CSToneMap
@@ -22,11 +22,11 @@ struct Material
     float nv;
     float kReflection;
     float kTransmission;
-    
+
     float3 checkerBoardColorA;
     float3 checkerBoardColorB;
     float2 checkerBoardFrequency;
-    
+
     float ior;
 };
 
@@ -40,7 +40,19 @@ struct Triangle
     float padding;
 };
 
-struct LightSource //Point light 
+// Flat BVH node — 48 bytes, matches RTMain.cs BVHNode exactly
+struct BVHNode
+{
+    float3 aabbMin;
+    int leftChild;   // index of left child; -1 if leaf
+    float3 aabbMax;
+    int rightChild;  // index of right child; -1 if leaf
+    int triStart;    // leaf: first triangle index in _Triangles
+    int triCount;    // leaf: > 0; internal node: 0
+    float2 padding;
+};
+
+struct LightSource //Point light
 {
     float3 position;
     float intensity;
@@ -69,9 +81,10 @@ float4x4 _CameraToWorld;
 float3 _WorldSpaceCameraPos;
 float _FocalLength;
 float _AspectRatio;
-StructuredBuffer<Triangle> _Triangles;
-StructuredBuffer<Material> _Materials;
+StructuredBuffer<Triangle>   _Triangles;
+StructuredBuffer<Material>   _Materials;
 StructuredBuffer<LightSource> _LightSources;
+StructuredBuffer<BVHNode>    _BVHNodes;
 int _TriangleCount;
 int _LightCount;
 
@@ -124,22 +137,67 @@ float RayTriangleIntersect(float3 ro, float3 rd, float3 v0, float3 v1, float3 v2
     return dot(e2, qvec) * invDet;
 }
 
+// Ray vs AABB slab test. Returns (tNear, tFar); hit when tNear <= tFar && tFar >= 0.
+float2 RayAABBIntersect(float3 ro, float3 rdInv, float3 bMin, float3 bMax)
+{
+    float3 t0 = (bMin - ro) * rdInv;
+    float3 t1 = (bMax - ro) * rdInv;
+    float3 tNear3 = min(t0, t1);
+    float3 tFar3  = max(t0, t1);
+    float tNear = max(max(tNear3.x, tNear3.y), tNear3.z);
+    float tFar  = min(min(tFar3.x,  tFar3.y),  tFar3.z);
+    return float2(tNear, tFar);
+}
+
+// BVH-accelerated closest intersection.
+// Traverses the BVH iteratively using a small stack, tests triangles only at leaves.
 bool FindClosestIntersect(float3 rayOrigin, float3 rayDirection, float maxT, out float hitT, out int hitTriangleIndex)
 {
-    // calculate intersection with triangles
     hitT = maxT;
     hitTriangleIndex = -1;
-    
-    for (int i = 0; i < _TriangleCount; i++)
+
+    float3 rdInv = float3(1.0 / rayDirection.x, 1.0 / rayDirection.y, 1.0 / rayDirection.z);
+
+    // Explicit stack — depth 64 handles trees up to ~65 k leaves (4 tris each)
+    int stack[64];
+    int stackTop = 0;
+    stack[0] = 0; // root node index
+    stackTop = 1;
+
+    [loop]
+    while (stackTop > 0)
     {
-        Triangle tri = _Triangles[i];
-        float t = RayTriangleIntersect(rayOrigin, rayDirection, tri.v0, tri.v1, tri.v2);
-        if (t > 0.001 && t < hitT) //0.001 to avoid self-intersection
+        int nodeIdx = stack[--stackTop];
+        BVHNode node = _BVHNodes[nodeIdx];
+
+        // AABB rejection
+        float2 aabbT = RayAABBIntersect(rayOrigin, rdInv, node.aabbMin, node.aabbMax);
+        if (aabbT.y < 0.001 || aabbT.x > aabbT.y || aabbT.x > hitT)
+            continue;
+
+        if (node.triCount > 0)
         {
-            hitT = t;
-            hitTriangleIndex = i;
+            // Leaf: test each triangle
+            [loop]
+            for (int i = node.triStart; i < node.triStart + node.triCount; i++)
+            {
+                Triangle tri = _Triangles[i];
+                float t = RayTriangleIntersect(rayOrigin, rayDirection, tri.v0, tri.v1, tri.v2);
+                if (t > 0.001 && t < hitT)
+                {
+                    hitT = t;
+                    hitTriangleIndex = i;
+                }
+            }
+        }
+        else
+        {
+            // Internal: push both children; near child last so it's popped first
+            stack[stackTop++] = node.rightChild;
+            stack[stackTop++] = node.leftChild;
         }
     }
+
     return hitTriangleIndex != -1;
 }
 
@@ -153,12 +211,12 @@ float2 GetInterpolatedUV(float3 p, Triangle tri)
     float d20 = dot(v2, v0);
     float d21 = dot(v2, v1);
     float denom = d00 * d11 - d01 * d01;
-    
+
     // v->v1, w->v2
     float v = (d11 * d20 - d01 * d21) / denom;
     float w = (d00 * d21 - d01 * d20) / denom;
     float u = 1.0f - v - w; // u->v0
-    
+
     return u * tri.uv0 + v * tri.uv1 + w * tri.uv2;
 }
 
@@ -192,22 +250,22 @@ float3 GetDiffuseColor(Material mat, HitRecord rec)
             if (dot(z, z) > 10.0)
                 break;
         }
-        
+
         if (iter == maxIter)
             return float3(0, 0, 0);
-        
+
         //color
         float smoothIter = iter - log2(log2(dot(z, z))) + 4.0;
         float t = smoothIter * 0.05;
         float3 color = 0.5 + 0.5 * cos(3.0 + t * 0.15 + float3(0.0, 0.6, 1.0));
-        
+
         return color;
     }
     //Procedural Brick
     else if (mat.materialType == 3)
     {
         float2 uv = rec.uv * 10.0; // density
-        
+
         // Staggered bricks
         if (floor(uv.y) % 2 == 0)
             uv.x += 0.5;
@@ -226,7 +284,7 @@ float3 GetDiffuseColor(Material mat, HitRecord rec)
         float2 scrollingUV = rec.uv;
         scrollingUV.x += _Time.y;
         float2 atlasUV = mat.uvRect.xy + (frac(scrollingUV) * mat.uvRect.zw);
-        
+
         return _MainTexAtlas.SampleLevel(sampler_MainTexAtlas, atlasUV, 0).rgb;
     }
 
@@ -426,13 +484,13 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
         float closestT = 1e30;
         int hitTriangleIndex = -1;
         bool hit = FindClosestIntersect(currentOrigin, currentDirection, MAX_TRACE_DISTANCE, closestT, hitTriangleIndex);
-        
+
         if (!hit || hitTriangleIndex == -1) // no hit
         {
             irradiance += throughput * float3(0.5, 0.7, 1.0); //blueish sky
             break;
         }
-        
+
         Triangle tri = _Triangles[hitTriangleIndex];
         Material mat = _Materials[tri.materialIndex];
         float3 hitPos = currentOrigin + closestT * currentDirection;
@@ -440,7 +498,7 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
         // normal
         float3 geometricNormal = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0)); //not smoothed
         float3 shadingNormal = GetSmoothNormal(hitPos, tri); //default using smoothed normal
-        
+
         // view (hitpoint to cam)
         float3 V = normalize(-currentDirection); // k2
         // Direct lighting is scaled by (1 - kTransmission): fully transparent surfaces contribute no diffuse/ambient
@@ -468,7 +526,7 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
             float eta = eta1 / eta2;
             float3 refractedDir = refract(currentDirection, shadingNormal, eta);
             //cosTheta = abs(cosTheta); // fresnel needs this
-            
+
             if (length(refractedDir) == 0) // Total internal reflection, treat as reflection
             {
                 currentDirection = reflect(currentDirection, shadingNormal);
@@ -493,7 +551,7 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
             break;
         }
     }
-    
+
     return irradiance;
 }
 
