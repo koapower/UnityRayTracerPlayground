@@ -93,7 +93,12 @@ RWStructuredBuffer<float2> _PartialBuffer;  // per-group (logLumSum, count)
 RWStructuredBuffer<float>  _LwaBuffer;      // [0] = final world adaptation luminance
 int _NumGroupsX;
 int _NumGroups;
-float _LdMax;
+
+// Tone reproduction parameters
+int   _ToneMode;       // 0=Ward, 1=Reinhard(const key), 2=Reinhard(pixel key)
+float _LdMax;          // Ward: max display luminance (cd/m²)
+float _ReinhardA;      // Reinhard: key value (mode 1, typically 0.18)
+float _ReinhardWhite;  // Reinhard: white point Lwhite (extended formula)
 
 float hash(float2 p)
 {
@@ -450,7 +455,7 @@ void CSLogAvg(uint groupIndex : SV_GroupIndex)
         _LwaBuffer[0] = exp(_SharedPartial[0].x / max(_SharedPartial[0].y, 1.0));
 }
 
-// --- CSToneMap: applies Ward (1994) tone reproduction using computed Lwa ---
+// --- CSToneMap: Ward / Reinhard tone reproduction using GPU-computed Lwa ---
 [numthreads(8, 8, 1)]
 void CSToneMap(uint3 id : SV_DispatchThreadID)
 {
@@ -462,14 +467,51 @@ void CSToneMap(uint3 id : SV_DispatchThreadID)
     float Lw  = dot(radiance, float3(0.2126, 0.7152, 0.0722));
     float Lwa = _LwaBuffer[0];
 
-    // Ward scale factor: sf = ((1.219 + (LdMax/2)^0.4) / (1.219 + Lwa^0.4))^2.5
-    float sfNum = 1.219 + pow(_LdMax / 2.0, 0.4);
-    float sfDen = 1.219 + pow(max(Lwa, EPSILON), 0.4);
-    float sf    = pow(sfNum / sfDen, 2.5);
-    float Ld    = clamp(sf * Lw, 0.0, 1.0);
+    if (_ToneMode == 3)
+    {
+        // No tone mapping — output raw HDR radiance directly
+        Result[id.xy] = float4(radiance, 1);
+        return;
+    }
 
-    // Scale RGB to preserve hue/saturation
-    Result[id.xy] = float4(radiance * (Ld / max(Lw, EPSILON)), 1);
+    float Ld;
+
+    if (_ToneMode == 0)
+    {
+        // Ward (1994): contrast-based scale factor
+        // sf = ((1.219 + (LdMax/2)^0.4) / (1.219 + Lwa^0.4))^2.5
+        float sfNum = 1.219 + pow(_LdMax / 2.0, 0.4);
+        float sfDen = 1.219 + pow(max(Lwa, EPSILON), 0.4);
+        float sf    = pow(sfNum / sfDen, 2.5);
+        Ld = clamp(sf * Lw, 0.0, 1.0);
+    }
+    else
+    {
+        // Reinhard (2002): determine key value a
+        float a;
+        if (_ToneMode == 1)
+        {
+            // Constant key: user-supplied a (typically 0.18 for mid-grey)
+            a = _ReinhardA;
+        }
+        else
+        {
+            // Pixel key: derive a from the center pixel's luminance
+            float3 centerRad = _HDRBuffer[uint2(width / 2, height / 2)].rgb;
+            a = max(dot(centerRad, float3(0.2126, 0.7152, 0.0722)), EPSILON);
+        }
+
+        // Scale scene luminance so that Lwa maps to key a
+        float L = (a / max(Lwa, EPSILON)) * Lw;
+
+        // Extended Reinhard with white point Lwhite:
+        // Ld = L * (1 + L/Lwhite²) / (1 + L)
+        float Lwhite2 = _ReinhardWhite * _ReinhardWhite;
+        Ld = L * (1.0 + L / Lwhite2) / (1.0 + L);
+    }
+
+    // Preserve hue/saturation by scaling the original RGB
+    Result[id.xy] = float4(saturate(radiance * (Ld / max(Lw, EPSILON))), 1);
 }
 
 float3 TraceRay(float3 rayOrigin, float3 rayDirection)
@@ -487,7 +529,8 @@ float3 TraceRay(float3 rayOrigin, float3 rayDirection)
 
         if (!hit || hitTriangleIndex == -1) // no hit
         {
-            irradiance += throughput * float3(0.5, 0.7, 1.0); //blueish sky
+            //irradiance += throughput * float3(0.5, 0.7, 1.0); //blueish sky
+            //do nothing to irradiance = black sky
             break;
         }
 

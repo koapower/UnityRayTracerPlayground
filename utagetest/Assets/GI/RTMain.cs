@@ -23,7 +23,10 @@ public class RTMain : MonoBehaviour
     private Texture2D _atlasTexture;
 
     [Header("Tone Reproduction")]
-    public float ldMax = 100f;
+    public int   toneMode      = 0;      // 0=Ward  1=Reinhard(const key)  2=Reinhard(pixel key)
+    public float ldMax         = 100f;   // Ward: max display luminance (cd/m²)
+    public float reinhardA     = 0.18f;  // Reinhard: key value
+    public float reinhardWhite = 4.0f;   // Reinhard: white point Lwhite
 
     private float _deltaTime = 0.0f;
     private float _updateInterval = 0.5f;
@@ -381,8 +384,11 @@ public class RTMain : MonoBehaviour
         rayTracerShader.SetBuffer(_kernelLogAvg, "_LwaBuffer", _lwaBuffer);
         rayTracerShader.Dispatch(_kernelLogAvg, 1, 1, 1);
 
-        // --- Kernel 3: CSToneMap — Ward tone map _HDRBuffer → Result ---
+        // --- Kernel 3: CSToneMap — tone map _HDRBuffer → Result ---
+        rayTracerShader.SetInt("_ToneMode", toneMode);
         rayTracerShader.SetFloat("_LdMax", ldMax);
+        rayTracerShader.SetFloat("_ReinhardA", reinhardA);
+        rayTracerShader.SetFloat("_ReinhardWhite", reinhardWhite);
         rayTracerShader.SetTexture(_kernelToneMap, "_HDRBuffer", _hdrBuffer);
         rayTracerShader.SetBuffer(_kernelToneMap, "_LwaBuffer", _lwaBuffer);
         rayTracerShader.SetTexture(_kernelToneMap, "Result", _target);
@@ -407,13 +413,63 @@ public class RTMain : MonoBehaviour
 
     void OnGUI()
     {
+        GUIStyle labelStyle = new GUIStyle(GUI.skin.label);
+        labelStyle.fontSize = 18;
+        labelStyle.normal.textColor = Color.white;
+
+        GUIStyle fpsStyle = new GUIStyle(labelStyle);
+        fpsStyle.normal.textColor = Color.green;
+
+        GUIStyle btnStyle = new GUIStyle(GUI.skin.button);
+        btnStyle.fontSize = 16;
+
+        float x = 10, y = 10, w = 300, rowH = 28;
+
+        // FPS
         float fps = 1.0f / _deltaTime;
-        string text = $"FPS: {fps:0.0} ({_deltaTime * 1000.0f:0.0} ms)";
+        GUI.Label(new Rect(x, y, w, rowH), $"FPS: {fps:0.0}  ({_deltaTime * 1000.0f:0.0} ms)", fpsStyle);
+        y += rowH + 6;
 
-        GUIStyle style = new GUIStyle();
-        style.fontSize = 30;
-        style.normal.textColor = Color.green;
+        // ── Tone mode selector ──
+        GUI.Label(new Rect(x, y, 120, rowH), "Tone Mode:", labelStyle);
+        string[] modeLabels = { "Ward", "Reinhard", "Reinhard (px)", "None" };
+        for (int i = 0; i < modeLabels.Length; i++)
+        {
+            GUIStyle s = new GUIStyle(btnStyle);
+            s.normal.textColor = (toneMode == i) ? Color.yellow : Color.white;
+            if (GUI.Button(new Rect(x + 120 + i * 95, y, 90, rowH), modeLabels[i], s))
+                toneMode = i;
+        }
+        y += rowH + 6;
 
-        GUI.Label(new Rect(10, 10, 200, 30), text, style);
+        // ── Per-mode parameters ──
+        if (toneMode == 3)
+        {
+            GUI.Label(new Rect(x, y, 370, rowH), "Raw HDR output — no tone mapping", labelStyle);
+        }
+        else if (toneMode == 0)
+        {
+            // Ward
+            GUI.Label(new Rect(x, y, 160, rowH), $"LdMax: {ldMax:F0} cd/m²", labelStyle);
+            ldMax = GUI.HorizontalSlider(new Rect(x + 165, y + 6, 200, 18), ldMax, 10f, 500f);
+        }
+        else
+        {
+            // Reinhard
+            if (toneMode == 1)
+            {
+                GUI.Label(new Rect(x, y, 160, rowH), $"Key (a): {reinhardA:F3}", labelStyle);
+                reinhardA = GUI.HorizontalSlider(new Rect(x + 165, y + 6, 200, 18), reinhardA, 0.01f, 1.0f);
+                y += rowH + 4;
+            }
+            else
+            {
+                GUI.Label(new Rect(x, y, 370, rowH), "Key (a): center pixel luminance", labelStyle);
+                y += rowH + 4;
+            }
+
+            GUI.Label(new Rect(x, y, 160, rowH), $"White pt: {reinhardWhite:F2}", labelStyle);
+            reinhardWhite = GUI.HorizontalSlider(new Rect(x + 165, y + 6, 200, 18), reinhardWhite, 0.5f, 16.0f);
+        }
     }
 }
