@@ -1,0 +1,3 @@
+Hi! This repo is a playground for me to learn ray tracing. You can load it by using Unity Editor version 6000.2.9f1 (This version is marked with package issues by Unity, it doesn't really matter but if you want bug free you could try some newer versions to open it).
+In GlobalIllumination scene, RTMain is the entry point for the ray tracer where we build buffers and send it to a compute shader. The shader outputs the image to a texture, then the texture is showed on a UI raw image.
+It is meant to be a real time ray tracer, you can play with the camera movement by enabling FirstPerseonCameraInputSystem script on Main Camera. The controls are the same as Minecraft (WASD shift space).
