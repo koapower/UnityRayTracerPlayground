@@ -1188,6 +1188,10 @@ MonoBehaviour:
   cam: {fileID: 330585545}
   rayTracerShader: {fileID: 7200000, guid: eabb01005c119004a85a97d2b58d2372, type: 3}
   outputImage: {fileID: 428561804}
+  toneMode: 0
+  ldMax: 100
+  reinhardA: 0.18
+  reinhardWhite: 4
 --- !u!4 &1077184419
 Transform:
   m_ObjectHideFlags: 0
@@ -1261,7 +1265,7 @@ Light:
   serializedVersion: 11
   m_Type: 2
   m_Color: {r: 1, g: 1, b: 1, a: 1}
-  m_Intensity: 400
+  m_Intensity: 100
   m_Range: 10
   m_SpotAngle: 30
   m_InnerSpotAngle: 21.80208
@@ -1457,8 +1461,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::RTMaterial
   mainTexture: {fileID: 0}
   materialType: 1
-  ambient: {r: 1, g: 1, b: 1, a: 1}
-  diffuse: {r: 1, g: 1, b: 1, a: 1}
+  ambient: {r: 0, g: 0, b: 0, a: 1}
+  diffuse: {r: 0, g: 0, b: 0, a: 1}
   specular: {r: 0.122641504, g: 0.122641504, b: 0.122641504, a: 1}
   kAmbient: 0
   kDiffuse: 0.8
